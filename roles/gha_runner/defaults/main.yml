@@ -1,6 +1,7 @@
 ---
-# Self-hosted GitHub Actions runner on the VM, so .github/workflows/deploy.yml can apply this repo locally.
-# See docs/RUNNING.md. Anyone who can run workflows on the repo gets root on the VM: keep the repo private.
+# Self-hosted GitHub Actions runner on the VM for the manual buttons in .github/workflows/deploy.yml.
+# The runner can become root. On a public repo, only enable it with "Require approval for all external
+# contributors" set, and never approve fork PR runs (docs/RUNNING.md, step 5).
 gha_runner_enabled: false
 gha_runner_repo_url: ""  # https://github.com/<owner>/<repo>
 gha_runner_labels: [research-vm]

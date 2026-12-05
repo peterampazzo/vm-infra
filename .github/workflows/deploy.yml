@@ -1,11 +1,10 @@
 ---
-# Runs on the self-hosted runner on the VM (roles/gha_runner). See docs/RUNNING.md.
-# Every job is skipped until the repo variable VM_RUNNER is "true", so nothing queues before the runner exists.
-name: Deploy
+# "Run workflow" buttons that run on the self-hosted runner on the VM (roles/gha_runner). See docs/RUNNING.md, step 5.
+# workflow_dispatch only: starting it needs write access. Merges to main are applied by roles/autodeploy (ansible-pull).
+# scripts/check_workflows.py fails CI if a self-hosted workflow gets any other trigger.
+# Every job is skipped until the repo variable VM_RUNNER is "true".
+name: VM
 "on":
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       action:
@@ -22,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: vm-infra-deploy
+  group: vm-infra-actions
   cancel-in-progress: false
 
 defaults:
@@ -32,36 +31,16 @@ defaults:
 env:
   ANSIBLE_FORCE_COLOR: "1"
   RUNNER_VENV: /opt/gha-runner/venv/bin
+  DEPLOY_LOCK: /run/vm-infra-deploy.lock  # deploy_lock_file, shared with ansible-pull
 
 jobs:
-  plan:
-    # Never run fork code on the VM.
-    if: vars.VM_RUNNER == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, research-vm]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare
-        env:
-          VAULT_PASSWORD: ${{ secrets.ANSIBLE_VAULT_PASSWORD }}
-        run: |
-          echo "$RUNNER_VENV" >> "$GITHUB_PATH"
-          (umask 077 && printf '%s' "$VAULT_PASSWORD" > .vault-pass)
-      - run: ansible-galaxy collection install -r requirements.yml
-      - name: make diff
-        run: |
-          set +e
-          make diff EXTRA="-e ansible_connection=local --limit $RUNNER_NAME" 2>&1 | tee plan.log
-          status=${PIPESTATUS[0]}
-          { echo '## make diff'; echo '```'; sed 's/\x1b\[[0-9;]*m//g' plan.log | tail -c 60000; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-      - if: always()
-        run: rm -f .vault-pass
-
   deploy:
-    if: vars.VM_RUNNER == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.action == 'deploy'))
+    if: vars.VM_RUNNER == 'true' && inputs.action == 'deploy'
     runs-on: [self-hosted, research-vm]
     environment: production  # add yourself as required reviewer
     steps:
+      - name: Only main is deployed
+        run: '[[ "$GITHUB_REF" == refs/heads/main ]] || { echo "deploy runs from main only; use diff for branches"; exit 1; }'
       - uses: actions/checkout@v4
       - name: Prepare
         env:
@@ -70,12 +49,12 @@ jobs:
           echo "$RUNNER_VENV" >> "$GITHUB_PATH"
           (umask 077 && printf '%s' "$VAULT_PASSWORD" > .vault-pass)
       - run: ansible-galaxy collection install -r requirements.yml
-      - run: make deploy EXTRA="-e ansible_connection=local --limit $RUNNER_NAME"
+      - run: flock -w 3600 "$DEPLOY_LOCK" make deploy EXTRA="-e ansible_connection=local --limit $RUNNER_NAME"
       - if: always()
         run: rm -f .vault-pass
 
   ops:
-    if: vars.VM_RUNNER == 'true' && github.event_name == 'workflow_dispatch' && inputs.action != 'deploy'
+    if: vars.VM_RUNNER == 'true' && inputs.action != 'deploy'
     runs-on: [self-hosted, research-vm]
     steps:
       - uses: actions/checkout@v4
@@ -92,6 +71,13 @@ jobs:
           JOB: ${{ inputs.job }}
         run: |
           [[ -z "$JOB" || "$JOB" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "invalid job name"; exit 1; }
-          make "$ACTION" JOB="$JOB" EXTRA="-e ansible_connection=local --limit $RUNNER_NAME"
+          cmd=(make "$ACTION" JOB="$JOB" EXTRA="-e ansible_connection=local --limit $RUNNER_NAME")
+          if [[ "$ACTION" == diff ]]; then
+            cmd=(flock -w 3600 "$DEPLOY_LOCK" "${cmd[@]}")
+          fi
+          "${cmd[@]}" 2>&1 | tee out.log
+          status=${PIPESTATUS[0]}
+          { echo "## make $ACTION"; echo '```'; sed 's/\x1b\[[0-9;]*m//g' out.log | tail -c 60000; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - if: always()
-        run: rm -f .vault-pass
+        run: rm -f .vault-pass out.log
